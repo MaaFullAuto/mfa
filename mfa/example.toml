@@ -1,0 +1,124 @@
+# config.toml 保存后台设置、全局策略和顶层 [[schedules]] 日程。
+# profiles/<name>.toml 和临时任务的 policy 只需写覆盖项。
+maintenance = false
+maintenance_time = "11:00"
+execution_timeout = 0 # 0 表示关闭会话级总时长限制（由基建 30 分钟上限、无进展看门狗与进程级 24h+60s 兜底控制）；填正整数可设会话级总时长上限（秒）
+# web_host = "127.0.0.1"
+# web_port = 8765
+# touch_mode = "MiniTouch"
+# ocr = { backend = "auto" }
+# ocr = { backend = "cpu" }
+# ocr = { backend = "gpu", description = "NVIDIA GeForce RTX 5060" }
+# 同名显卡可用 instance_path 指定 Windows 设备实例路径。
+
+# 显式声明设备列表；账号的 device（省略时默认取账号名）必须在此声明。
+# close_manager = false # 启动实例后关闭 MuMu 多开管理器
+# [[devices]]
+# type = "mumu"
+# name = "MuMu示例"
+# mode = "resident" # 选择 on_demand 后会在空闲五分钟后关闭此实例
+# instance = "MuMu模拟器12" # 可选：本机 MuMu 实例名，省略时默认等于 name
+# path = 'C:\Program Files\Netease\MuMu' # 可选：自定义 MuMu 安装目录
+# adb = 'C:\MuMu\nx_main\adb.exe' # 可选：覆盖该设备使用的 ADB 路径
+
+[app_update]
+enabled = true # 定期检查 MAA Full Auto 正式版更新并在 WebUI 与日志中提示（不自动覆盖文件）
+
+# 统一库存保持目标：驱动活动刷图、非活动优先级刷图、加工站常规合成与九色鹿垫刀保留。
+[inventory]
+chips = 20 # 每种芯片和芯片组的数量，也可填中文名到数量的映射
+purchase_certificates = 0
+lmd = 1000000
+skill_summaries = [50, 50, 100] # [卷1, 卷2, 卷3(按等效3级比较)]
+carbons = [50, 50, 50] # [碳, 碳素, 碳素组]
+materials = { T1 = 50, T2 = 100, "固源岩" = "+inf", "装置" = "+inf", T3 = 100, "扭转醇" = 0, "轻锰矿" = 0, "研磨石" = 0, "RMA70-12" = 0, T4 = 20, "三水锰矿" = 0, "五水研磨石" = 0, "改量装置" = 0, "白马醇" = 0, "糖聚块" = 0, "聚酸酯块" = 0, "RMA70-24" = 0, T5 = 10, "双极纳米片" = 0, "D32钢" = 0 }
+
+# fight 自动处理活动推关与补三星、周剿灭、刷图补库存、活动领奖和商店兑换。
+# 保全派驻使用独立的 sss 业务。
+[fight]
+annihilation = true # 按周进度和活动时间自动安排剿灭
+priority = ["chips", "purchase_certificates", "lmd", "skill_summaries"]
+fallback_stages = ["1-7"]
+
+[sidestory]
+shop_blacklist = ["数据增补仪", "数据增补条", "家具零件"]
+
+[credit]
+support_battle = true # 每个账号每游戏日最多一次
+
+[recruit]
+# 本槽可招的 1 星全部满潜时，先忽略 1 星，再判断授权。5、6 星满潜后仍可招募
+priority = [5] # 1、5、6 星按列表从前到后处理。同槽有未列出的稀有星级时留给玩家
+
+[recruit.indra_vulcan]
+enabled = true # 优先满潜因陀罗，再满潜火神。5 星须在 priority 中才会自动招募
+allow_skip_new = false # 开启后可放弃必得 NEW 的组合，改选目标干员概率最高的组合
+
+[infrast]
+plan_index = "auto"
+# 固定排班和 Expert 换班共用设施顺序。省略 file 和 plans 时使用 Core 自动换班。
+facility_order = ["Trade", "Mfg", "Control", "Power", "Office", "Reception", "Recycle", "Processing", "Training", "Dorm", "AssistantChange"]
+
+[infrast.inventory]
+rock_exit = 140
+rock_enter = 240
+device_exit = 70
+device_enter = 120
+lmd_min = 100000
+gold_low = 500
+gold_high = 2000
+shards_low = 10
+shards_high = 100
+
+[infrast.processing]
+# 专职干员策略整表替换。仅需固定换班时可在账号层用 strategy = {} 清空。
+strategy = { "蚀清:精二" = ["T4"], "镜匠:精二" = ["T4"], "年" = ["T4", "T5"] }
+
+# 原生参数在提交前覆盖业务参数。这里只列 Core 必填项及 MAA Full Auto 选用的策略。
+[core.StartUp]
+start_game_enabled = true
+
+[core.Fight]
+series = 0
+medicine_expire_days = 2 # 理智不足时允许使用 Core 识别为 2 天内到期的药，0 关闭
+
+[core.Infrast]
+replenish = true
+continue_training = true
+dorm_notstationed_enabled = true
+dorm_trust_enabled = true
+
+[core.Mall]
+force_shopping_if_credit_full = true
+
+[core.Recruit]
+times = 4
+select = [4]
+confirm = [3, 4]
+refresh = true
+preserve_tags = [] # 额外手动保留标签，优先于 recruit.priority
+level3_recruitment_permit_reserve = 50
+
+[core.Award]
+mail = true
+recruit = true
+orundum = true
+mining = true
+specialaccess = true
+signinevent = true
+
+[core.Roguelike]
+stop_when_investment_full = true
+
+[core.Copilot]
+ignore_requirements = true
+
+# [retention]
+# enabled = true
+# log_days = 7
+# success_days = 3
+# diagnostics_days = 7
+
+# [advanced]
+# resource_directory = 'C:\MaaFullAuto\resources'
+# adb = 'C:\MuMu\nx_main\adb.exe'

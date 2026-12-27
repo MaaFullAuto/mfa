@@ -1,0 +1,7 @@
+name = "example"
+enabled = false
+# 设备名称（必须在 config.toml 的 [[devices]] 中声明；省略时默认取账号名）。
+# device = "MuMu示例"
+client = "Official"
+# 关游戏前自动恢复的主界面主题名列表（留空则不切换；填多个时由 Core 随机选取其一）。
+# themes = ["孤星"]
