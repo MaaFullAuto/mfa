@@ -1,0 +1,7 @@
+work/
+dist/
+.cache/
+*.log
+__pycache__/
+*.py[cod]
+release-assets/

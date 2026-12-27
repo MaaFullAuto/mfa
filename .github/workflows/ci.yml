@@ -1,0 +1,40 @@
+name: MFA
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: CI Gate
+    runs-on: windows-latest
+    env:
+      UV_PYTHON: "3.15"
+    defaults:
+      run:
+        working-directory: mfa
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mfa
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MaaFullAuto/skland-api
+          ref: c1cc71a203eb1f12b082846467a5fec69b7fdb86
+          path: skland-api
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --locked ruff check --config pyproject.toml mfa tests scripts/build-python-portable.py scripts/prepare-python-resources.py scripts/test-python-webui.py
+      - run: uv run --locked ruff format --check --config pyproject.toml mfa tests scripts/build-python-portable.py scripts/prepare-python-resources.py scripts/test-python-webui.py
+      - run: uv run --locked python packaging/core/scripts/validate_patches.py --check-readme
+      - run: uv run --locked pytest -q -W error
+      - run: uv build --wheel
+      - run: uv run --no-project --with "playwright>=1.51,<2" python -m playwright install --only-shell chromium
+      - run: uv run scripts/test-webui.py
+      - run: uv run --locked --with "playwright>=1.51,<2" scripts/test-python-webui.py

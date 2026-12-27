@@ -1,0 +1,618 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maa-core-patches <patches@local>
+Date: Sun, 27 Dec 2026 18:56:58 +0800
+Subject: [PATCH] =?UTF-8?q?recruit:=20=E6=9A=82=E7=95=99=E6=9C=89=E6=94=B6?=
+ =?UTF-8?q?=E7=9B=8A=E7=9A=84=E7=A8=80=E6=9C=89=E7=BB=84=E5=90=88=E5=B9=B6?=
+ =?UTF-8?q?=E6=94=AF=E6=8C=81=E6=8C=89=E6=A7=BD=E4=BD=8D=E6=8C=87=E5=AE=9A?=
+ =?UTF-8?q?=E9=80=89=E8=AF=8D=E4=B8=8E=E6=97=B6=E9=95=BF?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ src/MaaCore/Assistant.cpp                     |   5 +
+ src/MaaCore/Task/Interface/RecruitTask.cpp    |  47 ++++
+ src/MaaCore/Task/Interface/RecruitTask.h      |  13 ++
+ .../Task/Miscellaneous/AutoRecruitTask.cpp    | 213 +++++++++++++++++-
+ .../Task/Miscellaneous/AutoRecruitTask.h      |  26 ++-
+ .../Miscellaneous/RecruitImageAnalyzer.cpp    |  48 ++--
+ .../Miscellaneous/RecruitImageAnalyzer.h      |   2 +
+ 7 files changed, 328 insertions(+), 26 deletions(-)
+
+diff --git a/src/MaaCore/Assistant.cpp b/src/MaaCore/Assistant.cpp
+index 9869d1d..817590d 100644
+--- a/src/MaaCore/Assistant.cpp
++++ b/src/MaaCore/Assistant.cpp
+@@ -342,8 +342,9 @@ asst::Assistant::TaskId asst::Assistant::append_task(const std::string& type, co
+     ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(MallTask)
+     ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(InfrastTask)
+     ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(OperProgressTask)
+     ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(RecruitTask)
++    ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(RecruitSlotTask)
+     ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(RoguelikeTask)
+     ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(CopilotTask)
+     ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(SSSCopilotTask)
+     ASST_ASSISTANT_APPEND_TASK_FROM_STRING_IF_BRANCH(ParadoxCopilotTask)
+@@ -403,8 +404,12 @@ bool asst::Assistant::set_task_params(TaskId task_id, const std::string& params)
+     for (auto&& [id, ptr] : m_tasks_list) {
+         if (id != task_id) {
+             continue;
+         }
++        // Reject the whole update, including the implicit enable=true, before changing anything.
++        if (ptr->get_task_chain() == RecruitSlotTask::TaskType) {
++            return false;
++        }
+         bool enable = json.get("enable", true);
+         ptr->set_enable(enable);
+         is_set = ptr->set_params(json);
+         break;
+diff --git a/src/MaaCore/Task/Interface/RecruitTask.cpp b/src/MaaCore/Task/Interface/RecruitTask.cpp
+index c012930..93b8661 100644
+--- a/src/MaaCore/Task/Interface/RecruitTask.cpp
++++ b/src/MaaCore/Task/Interface/RecruitTask.cpp
+@@ -78,12 +78,17 @@ bool asst::RecruitTask::set_params(const json::value& params)
+     bool yituliu_enabled = params.get("report_to_yituliu", false);
+     std::string yituliu_id = params.get("yituliu_id", "");
+     std::string server = params.get("server", "CN");
+
++    auto maxed = params.find<std::vector<std::string>>("maxed_operator_ids");
++    if (params.contains("maxed_operator_ids") && !maxed) {
++        return false;
++    }
+     m_auto_recruit_task_ptr->set_enable(true);
+
+     m_auto_recruit_task_ptr->set_max_times(times)
+         .set_need_refresh(refresh)
++        .set_defer_rare(params.get("defer_rare", false), maxed.value_or(std::vector<std::string> {}))
+         .set_use_expedited(expedite)
+         .set_select_extra_tags(extra_tags_mode)
+         .set_first_tags(first_tags)
+         .set_preserve_tags(std::move(preserve_tags))
+@@ -99,4 +104,46 @@ bool asst::RecruitTask::set_params(const json::value& params)
+         .set_retry_times(3);
+
+     return true;
+ }
++
++bool asst::RecruitSlotTask::set_params(const json::value& params)
++{
++    // This task spends a permit. Never silently discard a caller's "confirm" or "refresh" setting.
++    if (!params.is_object()) {
++        return false;
++    }
++    for (const auto& [key, value] : params.as_object()) {
++        if (key != "slot" && key != "time" && key != "tags" && key != "expected_tags" &&
++            !(key == "enable" && value.is<bool>())) {
++            return false;
++        }
++    }
++
++    const auto slot = params.find<int>("slot");
++    const auto time = params.find<int>("time");
++    const auto expected = params.find<std::vector<std::string>>("expected_tags");
++    const auto tags = params.find<std::vector<std::string>>("tags");
++    if (!slot || *slot < 1 || *slot > 4 || !time || *time < 60 || *time > 540 || *time % 10 != 0 || !expected ||
++        expected->size() != RecruitConfig::CorrectNumberOfTags || !tags || tags->empty() || tags->size() > 3) {
++        return false;
++    }
++
++    AutoRecruitTask::SlotRequest request { static_cast<size_t>(*slot - 1), *time, {}, {} };
++    for (const auto& name : *expected) {
++        const auto id = RecruitData.find_tag_id(name);
++        if (!RecruitData.get_all_tags().contains(id) || !request.expected.emplace(id).second) {
++            return false;
++        }
++    }
++    for (const auto& name : *tags) {
++        const auto id = RecruitData.find_tag_id(name);
++        if (!request.expected.contains(id) || !request.selected.emplace(id).second) {
++            return false;
++        }
++    }
++
++    auto task = std::make_shared<AutoRecruitTask>(m_callback, m_inst, TaskType, std::move(request));
++    task->set_retry_times(0);
++    m_subtasks.emplace_back(std::move(task));
++    return true;
++}
+diff --git a/src/MaaCore/Task/Interface/RecruitTask.h b/src/MaaCore/Task/Interface/RecruitTask.h
+index a886a8d..a9fb39e 100644
+--- a/src/MaaCore/Task/Interface/RecruitTask.h
++++ b/src/MaaCore/Task/Interface/RecruitTask.h
+@@ -18,5 +18,18 @@ public:
+
+ private:
+     std::shared_ptr<AutoRecruitTask> m_auto_recruit_task_ptr = nullptr;
+ };
++
++class RecruitSlotTask final : public InterfaceTask
++{
++public:
++    inline static constexpr std::string_view TaskType = "RecruitSlot";
++
++    RecruitSlotTask(const AsstCallback& callback, Assistant* inst) :
++        InterfaceTask(callback, inst, TaskType)
++    {
++    }
++
++    bool set_params(const json::value& params) override;
++};
+ }
+diff --git a/src/MaaCore/Task/Miscellaneous/AutoRecruitTask.cpp b/src/MaaCore/Task/Miscellaneous/AutoRecruitTask.cpp
+index 57d6ae9..0b3f12c 100644
+--- a/src/MaaCore/Task/Miscellaneous/AutoRecruitTask.cpp
++++ b/src/MaaCore/Task/Miscellaneous/AutoRecruitTask.cpp
+@@ -6,16 +6,58 @@
+ #include "Controller/Controller.h"
+ #include "Task/ProcessTask.h"
+ #include "Task/ReportDataTask.h"
+ #include "Utils/Logger.hpp"
++#include "Vision/Matcher.h"
+ #include "Vision/Miscellaneous/RecruitImageAnalyzer.h"
+ #include "Vision/MultiMatcher.h"
+ #include "Vision/OCRer.h"
+
+ #include <algorithm>
+ #include <boost/regex.hpp>
+ #include <ranges>
+
++namespace
++{
++// Evaluate each available tag set at both fixed timers. Keep every robot
++// option for comparison if at least one obtainable robot can still improve.
++std::vector<std::pair<int, const asst::RecruitCombs*>> rare_options(
++    const std::vector<asst::RecruitCombs>& combinations,
++    const std::set<std::string>& maxed)
++{
++    std::vector<std::pair<int, const asst::RecruitCombs*>> options;
++    bool useful_robot = false;
++    for (const auto& comb : combinations) {
++        // The native rating already excludes 1/2 stars at 9h and requires
++        // the top-senior tag for 6 stars.
++        if (comb.min_level >= 5) {
++            options.emplace_back(comb.min_level, &comb);
++        }
++        // At 3h50 only levels 1 through 4 can be recruited.
++        if (comb.opers.empty() || comb.opers.front().level != 1 ||
++            std::ranges::any_of(comb.opers, [](const auto& op) { return op.level >= 2 && op.level <= 4; })) {
++            continue;
++        }
++        options.emplace_back(1, &comb);
++        useful_robot |= std::ranges::any_of(comb.opers, [&](const auto& op) {
++            return op.level == 1 && !maxed.contains(op.id);
++        });
++    }
++    if (!useful_robot) {
++        std::erase_if(options, [](const auto& option) { return option.first == 1; });
++    }
++    return options;
++}
++
++// The timer starts at 01:00. Set the next whole hour, then subtract ten-minute steps.
++std::pair<int, int> timer_decrements(int time)
++{
++    const int tens = time % 60 / 10;
++    const int hour = time / 60 + (tens != 0);
++    return { hour == 1 ? 0 : 10 - hour, tens == 0 ? 0 : 6 - tens };
++}
++} // namespace
++
+ namespace asst::recruit_calc
+ {
+ // all combinations and their operator list, excluding empty set and 6-star operators while there is
+ // no senior tag
+@@ -211,8 +253,11 @@ asst::AutoRecruitTask& asst::AutoRecruitTask::set_server(std::string server) noe
+ }
+
+ bool asst::AutoRecruitTask::_run()
+ {
++    if (m_slot) {
++        return recruit_slot(*m_slot);
++    }
+     if (is_calc_only_task()) {
+         // 小工具中的公招计算，不需要点击确认按钮
+         return recruit_calc_task().success;
+     }
+@@ -374,9 +419,9 @@ asst::AutoRecruitTask::recruit_result asst::AutoRecruitTask::recruit_one(const R
+     if (need_exit()) {
+         return recruit_result::failed;
+     }
+
+-    if (m_set_time && !check_timer(calc_result.recruitment_time)) {
++    if (m_set_time && !check_timer(ctrler()->get_image(), calc_result.recruitment_time, false)) {
+         // timer was not set to 09:00:00 properly, likely the tag selection was also corrupted
+         // see
+         // https://github.com/MaaAssistantArknights/MaaAssistantArknights/pull/300#issuecomment-1073287984
+         // return and try later
+@@ -627,11 +672,40 @@ asst::AutoRecruitTask::calc_task_result_type asst::AutoRecruitTask::recruit_calc
+         if (need_exit()) {
+             return {};
+         }
+
++        bool defer_rare = false;
++        if (m_defer_rare && !is_calc_only_task()) {
++            const auto options = rare_options(result_vec, m_maxed_ids);
++            if (!options.empty()) {
++                defer_rare = true;
++                auto rare = basic_info_with_what("RecruitRareSlot");
++                auto& details = rare["details"];
++                details["slot"] = index + 1;
++                details["tags"] = info["details"]["tags"];
++                details["can_submit"] = m_has_permit && !has_skip_tag;
++                json::array choices;
++                for (const auto& [level, comb] : options) {
++                    json::array opers;
++                    for (const auto& op : comb->opers) {
++                        if (op.level == level) {
++                            opers.emplace_back(json::object { { "id", op.id }, { "name", op.name } });
++                        }
++                    }
++                    choices.emplace_back(json::object {
++                        { "level", level },
++                        { "tags", json::array(get_tag_names(comb->tags)) },
++                        { "opers", std::move(opers) },
++                    });
++                }
++                details["options"] = std::move(choices);
++                callback(AsstMsg::SubTaskExtraInfo, rare);
++            }
++        }
++
+         // refresh
+         // clang-format off
+-        if (m_need_refresh && m_has_refresh &&  // 基础条件
++        if (!defer_rare && m_need_refresh && m_has_refresh &&  // 基础条件
+             !has_special_tag &&                 // 5 星以上 tag 不刷新
+             !has_skip_tag &&                    // 保留词条时不刷新
+             final_combination.min_level == 3)   // 如果只有 3 星 tag，即使有倾向 tag 也应该刷新
+         // clang-format on
+@@ -686,8 +760,12 @@ asst::AutoRecruitTask::calc_task_result_type asst::AutoRecruitTask::recruit_calc
+             calc_task_result_type result(calc_task_result::no_permit);
+             return result;
+         }
+
++        if (defer_rare) {
++            return calc_task_result_type(calc_task_result::force_skip);
++        }
++
+         if (final_combination.min_level > 4) {
+             has_special_tag = true;
+         }
+
+@@ -747,13 +825,9 @@ asst::AutoRecruitTask::calc_task_result_type asst::AutoRecruitTask::recruit_calc
+
+         // try to set the timer to desired value
+         if (m_set_time) {
+             Log.info("recruitment time:", recruitment_time, "min");
+-            const int desired_hour = recruitment_time / 60;
+-            const int desired_minute_div_10 = (recruitment_time % 60) / 10;
+-            const int temp = desired_hour + (desired_minute_div_10 != 0);
+-            const int hour_delta = (1 < temp) ? (1 + 9 - temp) : (temp - 1);
+-            const int minute_delta = (0 < desired_minute_div_10) ? (0 + 6 - desired_minute_div_10) : (0);
++            const auto [hour_delta, minute_delta] = timer_decrements(recruitment_time);
+             for (int i = 0; i < hour_delta; ++i) {
+                 ctrler()->click(image_analyzer.get_hour_decrement_rect());
+             }
+             for (int i = 0; i < minute_delta; ++i) {
+@@ -799,17 +873,136 @@ asst::AutoRecruitTask::calc_task_result_type asst::AutoRecruitTask::recruit_calc
+     save_img(utils::path("debug") / utils::path("recruit"));
+     return {};
+ }
+
++// A single slot is an independent operation. Never call hire_all, refresh, recruit_now or the
++// retrying RecruitConfirm process. One click can consume a permit even if the next frame is lost.
++bool asst::AutoRecruitTask::recruit_slot(const SlotRequest& request)
++{
++    const auto slot = request.index;
++    const int delay = Config.get_options().task_delay;
++    const auto result = [&](const std::string& status, const char* reason) {
++        auto info = basic_info_with_what("RecruitSlotResult");
++        info["details"] = json::object {
++            { "slot", slot + 1 },
++            { "status", status },
++            { "reason", reason },
++            { "tags", json::array(get_tag_names({ request.selected.begin(), request.selected.end() })) },
++            { "time", request.minutes },
++        };
++        callback(AsstMsg::SubTaskExtraInfo, info);
++        return status == "confirmed";
++    };
++    const auto in_slot = [slot](const TextRect& button) {
++        return slot_index_from_rect(button.rect) == slot;
++    };
++    const auto on_home = [](const cv::Mat& image) {
++        if (image.empty()) {
++            return false;
++        }
++        OCRer home(image);
++        home.set_task_info("RecruitFlag");
++        return home.analyze().has_value();
++    };
++    const auto click = [&](const Rect& rect) {
++        return !need_exit() && !rect.empty() &&
++               ctrler()->click(Point(rect.x + rect.width / 2, rect.y + rect.height / 2));
++    };
++
++    if (need_exit() || !recruit_begin()) {
++        return result("skipped", "home_unavailable");
++    }
++    const auto home = ctrler()->get_image();
++    if (!on_home(home)) {
++        return result("skipped", "home_unavailable");
++    }
++    const auto starts = start_recruit_analyze(home);
++    if (std::ranges::count_if(starts, in_slot) != 1) {
++        return result("skipped", "slot_unavailable");
++    }
++    if (!click(std::ranges::find_if(starts, in_slot)->rect) || !sleep(delay)) {
++        return result("skipped", "open_failed");
++    }
++
++    const auto skip = [&](const char* reason) {
++        if (!need_exit()) {
++            click_return_button();
++        }
++        return result("skipped", reason);
++    };
++    const auto initial = ctrler()->get_image();
++    RecruitImageAnalyzer page(initial);
++    if (initial.empty() || !page.analyze() || !page.matches_tags(request.expected, {})) {
++        return skip("tags_mismatch");
++    }
++    if (!page.get_permit_rect().empty()) {
++        return skip("no_permit");
++    }
++
++    const auto [hours, minutes] = timer_decrements(request.minutes);
++    for (int i = 0; i < hours; ++i) {
++        if (!click(page.get_hour_decrement_rect())) {
++            return skip("timer_failed");
++        }
++    }
++    for (int i = 0; i < minutes; ++i) {
++        if (!click(page.get_minute_decrement_rect())) {
++            return skip("timer_failed");
++        }
++    }
++    for (const auto& tag : page.get_tags_result()) {
++        if (request.selected.contains(tag.text) && !click(tag.rect)) {
++            return skip("selection_failed");
++        }
++    }
++    if (!sleep(delay)) {
++        return result("skipped", "interrupted");
++    }
++
++    // Verify the labels, all five selection states, both timer fields, and the button on one frame.
++    const auto before_confirm = ctrler()->get_image();
++    RecruitImageAnalyzer check(before_confirm);
++    if (before_confirm.empty() || !check.analyze() || !check.matches_tags(request.expected, request.selected)) {
++        return skip("selection_mismatch");
++    }
++    if (!check.get_permit_rect().empty()) {
++        return skip("no_permit");
++    }
++    if (!check_timer(before_confirm, request.minutes, true)) {
++        return skip("timer_mismatch");
++    }
++    Matcher confirm_button(before_confirm);
++    confirm_button.set_task_info("RecruitConfirm");
++    const auto button = confirm_button.analyze();
++    if (!button || need_exit()) {
++        return skip("confirm_unavailable");
++    }
++    if (!click(button->rect)) {
++        return result("unknown", "confirm_failed");
++    }
++
++    // A transition back to the list alone does not prove the requested slot started recruiting.
++    for (int attempt = 0; attempt < 5 && sleep((std::max)(500, delay)); ++attempt) {
++        const auto image = ctrler()->get_image();
++        if (on_home(image)) {
++            OCRer now(image);
++            now.set_task_info("RecruitNow");
++            if (auto buttons = now.analyze(); buttons && std::ranges::any_of(*buttons, in_slot)) {
++                return result("confirmed", "recruiting");
++            }
++        }
++    }
++    return result("unknown", "confirmation_unverified");
++}
++
+ bool asst::AutoRecruitTask::recruit_begin()
+ {
+     ProcessTask task(*this, { "RecruitBegin" });
+     return task.run();
+ }
+
+-bool asst::AutoRecruitTask::check_timer(int minutes_expected)
++bool asst::AutoRecruitTask::check_timer(const cv::Mat& image, int minutes_expected, bool verify_zero_minutes)
+ {
+-    const auto image = ctrler()->get_image();
+     const auto replace_map = Task.get<OcrTaskInfo>("NumberOcrReplace")->replace_map;
+
+     {
+         OCRer hour_ocr(image);
+@@ -822,9 +1015,9 @@ bool asst::AutoRecruitTask::check_timer(int minutes_expected)
+         if (hour_ocr.get_result().front().text != desired_hour_str) {
+             return false;
+         }
+     }
+-    if (minutes_expected % 60 == 0) {
++    if (!verify_zero_minutes && minutes_expected % 60 == 0) {
+         return true; // minute counter stays untouched
+     }
+
+     {
+diff --git a/src/MaaCore/Task/Miscellaneous/AutoRecruitTask.h b/src/MaaCore/Task/Miscellaneous/AutoRecruitTask.h
+index fb43614..35e4cfe 100644
+--- a/src/MaaCore/Task/Miscellaneous/AutoRecruitTask.h
++++ b/src/MaaCore/Task/Miscellaneous/AutoRecruitTask.h
+@@ -19,11 +19,31 @@ class AutoRecruitTask final : public AbstractTask
+ public:
+     using AbstractTask::AbstractTask;
+     virtual ~AutoRecruitTask() override = default;
+
++    struct SlotRequest
++    {
++        size_t index;
++        int minutes;
++        std::set<RecruitConfig::TagId> expected;
++        std::set<RecruitConfig::TagId> selected;
++    };
++
++    AutoRecruitTask(const AsstCallback& callback, Assistant* inst, std::string_view chain, SlotRequest request) :
++        AbstractTask(callback, inst, chain),
++        m_slot(std::move(request))
++    {
++    }
++
+     AutoRecruitTask& set_select_level(std::vector<int> select_level) noexcept;
+     AutoRecruitTask& set_confirm_level(std::vector<int> confirm_level) noexcept;
+     AutoRecruitTask& set_level3_recruitment_permit_reserve(int reserve) noexcept;
++    AutoRecruitTask& set_defer_rare(bool defer, const std::vector<std::string>& maxed)
++    {
++        m_defer_rare = defer;
++        m_maxed_ids = std::set<std::string>(maxed.begin(), maxed.end());
++        return *this;
++    }
+     AutoRecruitTask& set_need_refresh(bool need_refresh) noexcept;
+     AutoRecruitTask& set_max_times(int max_times) noexcept;
+     AutoRecruitTask& set_use_expedited(bool use_or_not) noexcept;
+     AutoRecruitTask& set_select_extra_tags(ExtraTagsMode select_extra_tags_mode) noexcept;
+@@ -56,9 +76,10 @@ protected:
+     std::optional<Rect> try_get_start_button(const cv::Mat&);
+     recruit_result recruit_one(const Rect&);
+     bool check_recruit_home_page();
+     bool recruit_begin();
+-    bool check_timer(int);
++    bool recruit_slot(const SlotRequest& request);
++    static bool check_timer(const cv::Mat& image, int minutes_expected, bool verify_zero_minutes);
+     bool recruit_now();
+     bool confirm();
+     bool refresh();
+     // 检查是否有已完成且未领取的招募，有则领取，无则返回true
+@@ -165,12 +186,15 @@ protected:
+     }
+
+     calc_task_result_type recruit_calc_task(slot_index = 0);
+
++    const std::optional<SlotRequest> m_slot;
+     std::vector<int> m_select_level;
+     std::vector<int> m_confirm_level;
+     int m_level3_recruitment_permit_reserve = 0;
+     bool m_need_refresh = false;
++    bool m_defer_rare = false;
++    std::set<std::string> m_maxed_ids;
+     bool m_use_expedited = false; // 是否使用加急许可
+     ExtraTagsMode m_select_extra_tags_mode = ExtraTagsMode::NoExtra;
+     std::vector<std::string> m_first_tags;
+     std::vector<RecruitConfig::TagId> m_preserve_tags = { "支援机械" };
+diff --git a/src/MaaCore/Vision/Miscellaneous/RecruitImageAnalyzer.cpp b/src/MaaCore/Vision/Miscellaneous/RecruitImageAnalyzer.cpp
+index d05de69..02bcb63 100644
+--- a/src/MaaCore/Vision/Miscellaneous/RecruitImageAnalyzer.cpp
++++ b/src/MaaCore/Vision/Miscellaneous/RecruitImageAnalyzer.cpp
+@@ -1,8 +1,9 @@
+ #include "RecruitImageAnalyzer.h"
+
+ #include "Config/Miscellaneous/RecruitConfig.h"
+ #include "Config/TaskData.h"
++#include "MaaUtils/NoWarningCV.hpp"
+ #include "Utils/Logger.hpp"
+ #include "Utils/StringMisc.hpp"
+ #include "Vision/Matcher.h"
+ #include "Vision/MultiMatcher.h"
+@@ -23,20 +24,13 @@ bool asst::RecruitImageAnalyzer::analyze()
+ }
+
+ bool asst::RecruitImageAnalyzer::tags_analyze()
+ {
+-    static bool analyzer_inited = false;
+-    static OCRer tags_analyzer;
+-    if (!analyzer_inited) {
+-        tags_analyzer.set_task_info("RecruitTags");
+-        auto& all_tags_set = RecruitData.get_all_tags_displayed();
+-
+-        // 已经 fullMatch，不会再把 `支援机械` 匹配成 `支援`、`高级资深干员` 匹配成 `资深干员` 了，因此不必再排序。
+-        tags_analyzer.set_required(std::vector(all_tags_set.begin(), all_tags_set.end()));
+-        analyzer_inited = true;
+-    }
+-
+-    tags_analyzer.set_image(m_image);
++    // A verification frame must never share a mutable OCR image with a different task.
++    OCRer tags_analyzer(m_image);
++    tags_analyzer.set_task_info("RecruitTags");
++    const auto& all_tags_set = RecruitData.get_all_tags_displayed();
++    tags_analyzer.set_required(std::vector(all_tags_set.begin(), all_tags_set.end()));
+
+     if (tags_analyzer.analyze()) {
+         std::vector<asst::TextRect> result = tags_analyzer.get_result();
+         for (auto& tag : result) {
+@@ -44,11 +38,8 @@ bool asst::RecruitImageAnalyzer::tags_analyze()
+         }
+
+         m_tags_result = std::move(result);
+         return true;
+-        // if (m_tags_result.size() == RecruitData.CorrectNumberOfTags) {
+-        //     return true;
+-        // }
+     }
+     return false;
+ }
+
+@@ -135,4 +126,31 @@ std::optional<int> asst::RecruitImageAnalyzer::get_recruitment_permit_count() co
+
+     Log.warn("Failed to parse recruitment permit count from OCR results:", *results);
+     return std::nullopt;
+ }
++
++// Check each label's own background. A count of highlighted buttons cannot detect swapped tags.
++bool asst::RecruitImageAnalyzer::matches_tags(
++    const std::set<std::string>& expected,
++    const std::set<std::string>& selected) const
++{
++    if (m_tags_result.size() != expected.size()) {
++        return false;
++    }
++    auto remaining = expected;
++    for (const auto& tag : m_tags_result) {
++        if (!remaining.erase(tag.text) || tag.rect.empty() ||
++            !Rect(0, 0, m_image.cols, m_image.rows).include(tag.rect)) {
++            return false;
++        }
++        cv::Mat hsv;
++        cv::cvtColor(make_roi(m_image, tag.rect), hsv, cv::COLOR_BGR2HSV);
++        cv::Mat blue;
++        cv::inRange(hsv, cv::Scalar(85, 90, 100), cv::Scalar(115, 255, 255), blue);
++        // Reject ambiguous highlights rather than toggling an already selected tag.
++        const double ratio = static_cast<double>(cv::countNonZero(blue)) / blue.total();
++        if (selected.contains(tag.text) ? ratio < 0.30 : ratio > 0.08) {
++            return false;
++        }
++    }
++    return true;
++}
+diff --git a/src/MaaCore/Vision/Miscellaneous/RecruitImageAnalyzer.h b/src/MaaCore/Vision/Miscellaneous/RecruitImageAnalyzer.h
+index 88260d5..2d2f1d7 100644
+--- a/src/MaaCore/Vision/Miscellaneous/RecruitImageAnalyzer.h
++++ b/src/MaaCore/Vision/Miscellaneous/RecruitImageAnalyzer.h
+@@ -1,8 +1,9 @@
+ #pragma once
+ #include "Vision/VisionHelper.h"
+
+ #include <optional>
++#include <set>
+
+ #include "Common/AsstTypes.h"
+
+ namespace asst
+@@ -14,8 +15,9 @@ public:
+     RecruitImageAnalyzer(const cv::Mat& image, const Rect& roi) = delete;
+     virtual ~RecruitImageAnalyzer() override = default;
+
+     bool analyze();
++    bool matches_tags(const std::set<std::string>& expected, const std::set<std::string>& selected) const;
+
+     const std::vector<TextRect>& get_tags_result() const noexcept { return m_tags_result; }
+
+     Rect get_hour_decrement_rect() const noexcept { return m_hour_decrement; }

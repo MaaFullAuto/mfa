@@ -1,0 +1,13 @@
+/dist/
+/build/
+/agents-temp/
+/.venv/
+/data-python/
+/data/
+*.db
+*.db-shm
+*.db-wal
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/

@@ -1,0 +1,8 @@
+{
+  "act47sre": {
+    "commit": "db5b9bb0a155d05394da305e2ee0251c46dd2423",
+    "missions": ["act47sre_activity_stage/btn_mission.png"],
+    "shop": ["act47sre_activity_stage/btn_shop.png"],
+    "shop_banner": "shop/title_shop_act47sre/img_bkg.png"
+  }
+}
